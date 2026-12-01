@@ -2,9 +2,9 @@
  * Vercel serverless function: proefles aanmelding → Laposta
  * Vereiste env var in Vercel: LAPOSTA_API_KEY
  * Gmail-concept staat standaard uit. Zet ENABLE_GMAIL_DRAFTS=true om dit aan te zetten.
- * Interne Gmail-notificatie staat standaard uit. Zet ENABLE_GMAIL_NOTIFICATIONS=true om dit aan te zetten.
- * Bevestigingsmail naar aanvrager staat standaard aan. Zet ENABLE_GMAIL_RECEIPTS=false om dit uit te zetten.
- * Optioneel voor Gmail: GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET,
+ * Resend-notificatie staat standaard uit. Zet ENABLE_GMAIL_NOTIFICATIONS=true om dit aan te zetten (bestaande instelling).
+ * Resend-bevestigingsmail naar aanvrager staat standaard aan. Zet ENABLE_GMAIL_RECEIPTS=false om dit uit te zetten.
+ * Voor Resend: RESEND_API_KEY, RESEND_FROM, RESEND_REPLY_TO.\n * Optioneel voor Gmail-concepten: GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET,
  * GMAIL_REFRESH_TOKEN, GMAIL_DRAFT_FROM, GMAIL_DRAFT_USER, GMAIL_NOTIFICATION_FROM, GMAIL_NOTIFICATION_TO.
  * AI-tekst staat standaard uit. Alleen met ENABLE_AI_DRAFT_TEXT=true wordt OpenAI gebruikt.
  *
@@ -511,46 +511,43 @@ async function createGmailDraft({ to, mail }) {
   return response.json();
 }
 
-async function sendGmailMessage({ to, mail }) {
-  const from = process.env.GMAIL_NOTIFICATION_FROM || process.env.GMAIL_DRAFT_FROM || 'info@imajuku.nl';
-  const userId = process.env.GMAIL_DRAFT_USER || 'me';
-  console.log('Gmail-notificatie proefles starten', JSON.stringify({
-    to,
-    from,
-    userId,
-    subject: mail.subject,
-  }));
-
-  const accessToken = await getGmailAccessToken();
-  if (!to) {
-    console.log('Gmail-notificatie proefles overgeslagen: ontvanger ontbreekt');
-    return;
+async function sendResendMessage({ to, mail }) {
+  const apiKey = process.env.RESEND_API_KEY;
+  const from = compactHeader(process.env.RESEND_FROM || '');
+  const replyTo = compactHeader(process.env.RESEND_REPLY_TO || 'info@imajuku.nl');
+  if (!apiKey || !from) {
+    throw new Error('Resend-config ontbreekt: RESEND_API_KEY of RESEND_FROM');
+  }
+  if (!to || !String(to).trim()) {
+    throw new Error('Resend: ontvanger ontbreekt');
   }
 
-  const raw = base64Url(buildMimeMessage({
-    from,
-    fromName: mail.fromName,
-    to,
-    subject: mail.subject,
-    text: mail.text,
-    html: mail.html,
-  }));
-
-  const response = await fetch(`https://gmail.googleapis.com/gmail/v1/users/${encodeURIComponent(userId)}/messages/send`, {
+  const fromName = compactHeader(mail.fromName || process.env.GMAIL_FROM_NAME || 'Ima Juku Aikido');
+  const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${accessToken}`,
+      Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ raw }),
+    body: JSON.stringify({
+      from: `${fromName} <${from}>`,
+      to: [String(to).trim()],
+      reply_to: replyTo,
+      subject: mail.subject,
+      text: mail.text,
+      html: mail.html,
+    }),
   });
-
+  const result = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const errorText = await response.text().catch(() => '');
-    throw new Error(`Gmail notificatiefout ${response.status}: ${errorText}`);
+    const errorName = typeof result.name === 'string' && /^[a-zA-Z0-9_]+$/.test(result.name)
+      ? result.name : 'unknown_error';
+    throw new Error(`Resend verzendfout ${response.status}: ${errorName}`);
   }
-
-  return response.json();
+  if (!result.id) {
+    throw new Error('Resend: geen bericht-ID ontvangen');
+  }
+  return result;
 }
 
 function buildNotificationRow(label, value, options = {}) {
@@ -806,51 +803,51 @@ async function createTeacherDraftSafely({ data, locaties, dateAnalysis, reason }
 
 async function sendApplicantReceiptSafely({ data, locaties, dateAnalysis, reason }) {
   if (process.env.ENABLE_GMAIL_RECEIPTS === 'false') {
-    console.log('Gmail-bevestiging proefles uitgeschakeld', JSON.stringify({ reason }));
+    console.log('Resend-bevestiging proefles uitgeschakeld', JSON.stringify({ reason }));
     return;
   }
 
   try {
     const receiptMail = buildApplicantReceiptMail({ data, locaties, dateAnalysis });
-    const receipt = await sendGmailMessage({
+    const receipt = await sendResendMessage({
       to: data['PI6DA7TLP7'],
       mail: receiptMail,
     });
     if (!receipt) {
-      console.log('Gmail-bevestiging proefles overgeslagen', JSON.stringify({ reason }));
+      console.log('Resend-bevestiging proefles overgeslagen', JSON.stringify({ reason }));
       return;
     }
-    console.log('Gmail-bevestiging proefles verstuurd', JSON.stringify({
+    console.log('Resend-bevestiging proefles verstuurd', JSON.stringify({
       messageId: receipt?.id || null,
       reason,
     }));
   } catch (receiptErr) {
-    console.error('Gmail-bevestiging proefles mislukt:', receiptErr);
+    console.error('Resend-bevestiging proefles mislukt:', receiptErr);
   }
 }
 
 async function sendTeacherNotificationSafely({ data, locaties, dateAnalysis, reason }) {
   if (process.env.ENABLE_GMAIL_NOTIFICATIONS !== 'true') {
-    console.log('Gmail-notificatie proefles uitgeschakeld', JSON.stringify({ reason }));
+    console.log('Resend-notificatie proefles uitgeschakeld', JSON.stringify({ reason }));
     return;
   }
 
   try {
     const notificationMail = buildTeacherNotificationMail({ data, locaties, dateAnalysis });
-    const notification = await sendGmailMessage({
+    const notification = await sendResendMessage({
       to: process.env.GMAIL_NOTIFICATION_TO || 'info@imajuku.nl',
       mail: notificationMail,
     });
     if (!notification) {
-      console.log('Gmail-notificatie proefles overgeslagen', JSON.stringify({ reason }));
+      console.log('Resend-notificatie proefles overgeslagen', JSON.stringify({ reason }));
       return;
     }
-    console.log('Gmail-notificatie proefles verstuurd', JSON.stringify({
+    console.log('Resend-notificatie proefles verstuurd', JSON.stringify({
       messageId: notification?.id || null,
       reason,
     }));
   } catch (notificationErr) {
-    console.error('Gmail-notificatie proefles mislukt:', notificationErr);
+    console.error('Resend-notificatie proefles mislukt:', notificationErr);
   }
 }
 
@@ -929,7 +926,7 @@ module.exports = async function handler(req, res) {
     });
 
     const result = await lapostaRes.json().catch(() => ({}));
-    console.log('Laposta status:', lapostaRes.status, JSON.stringify(result));
+    console.log('Laposta status:', lapostaRes.status);
 
     if (lapostaRes.ok) {
       await sendApplicantReceiptSafely({ data: d, locaties, dateAnalysis, reason: 'laposta-new-member' });
@@ -943,7 +940,7 @@ module.exports = async function handler(req, res) {
       return res.redirect(302, '/bedankt?al=1');
     }
 
-    console.error('Laposta fout:', lapostaRes.status, JSON.stringify(result));
+    console.error('Laposta fout:', lapostaRes.status);
     return res.redirect(302, '/proefles?fout=1');
 
   } catch (err) {
